@@ -1,0 +1,22 @@
+[workspace]
+members = [
+    "crates/netlatch-ip",
+    "crates/netlatch",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+authors = ["João Víctor Oliveira Santos <sektronium>"]
+repository = "https://github.com/sektronium/netlatch"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

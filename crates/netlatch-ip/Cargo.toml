@@ -1,0 +1,14 @@
+[package]
+name = "netlatch-ip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Deterministic IANA special-purpose IPv4/IPv6 and CIDR SSRF classification (no_std, zero dependencies, Kani-verified)"
+keywords = ["ssrf", "ip", "cidr", "no-std", "security"]
+categories = ["network-programming", "no-std"]
+
+[lints]
+workspace = true

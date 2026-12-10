@@ -1,0 +1,22 @@
+[package]
+name = "netlatch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Fail-closed SSRF protection, strict HTTP(S) URL parsing, and DNS-pinned TCP/HTTP resolution (anti-TOCTOU, zero async)"
+keywords = ["ssrf", "dns-pinning", "security", "http", "networking"]
+categories = ["network-programming", "web-programming::http-client"]
+
+[features]
+default = []
+ureq = ["dep:ureq"]
+
+[dependencies]
+netlatch-ip = { version = "0.1.0", path = "../netlatch-ip" }
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
+
+[lints]
+workspace = true
