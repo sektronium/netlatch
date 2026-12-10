@@ -1,6 +1,9 @@
 # netlatch
 
 [![CI](https://github.com/sektronium/netlatch/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sektronium/netlatch/actions/workflows/ci.yml)
+[![crates.io: netlatch](https://img.shields.io/crates/v/netlatch.svg?label=crates.io%20netlatch)](https://crates.io/crates/netlatch)
+[![crates.io: netlatch-ip](https://img.shields.io/crates/v/netlatch-ip.svg?label=crates.io%20netlatch-ip)](https://crates.io/crates/netlatch-ip)
+[![docs.rs](https://docs.rs/netlatch/badge.svg)](https://docs.rs/netlatch)
 [![Release v0.1.0](https://img.shields.io/github/v/release/sektronium/netlatch?label=release)](https://github.com/sektronium/netlatch/releases/tag/v0.1.0)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![MSRV: Rust 1.88](https://img.shields.io/badge/MSRV-Rust%201.88-orange.svg)](Cargo.toml)
