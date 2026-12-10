@@ -123,6 +123,19 @@ let _resp = agent.get(&format!("{}{}", url.origin(), url.path)).call()?;
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor workflow and local verification gates |
 | [`NOTICE`](NOTICE) | Attribution notice |
 
+
+---
+
+<!-- ECOSYSTEM:START -->
+## Ecosystem
+
+| Component | Role | Crate / Artifact |
+| --- | --- | --- |
+| [`netlatch`](https://github.com/sektronium/netlatch) | SSRF defense, DNS pinning & `#![no_std]` IP/CIDR classification | [`netlatch`](https://crates.io/crates/netlatch) · [`netlatch-ip`](https://crates.io/crates/netlatch-ip) (`v0.1.0`) |
+| [`jsonlatch`](https://github.com/sektronium/jsonlatch) | Strict RFC 8259 parser, zero-DOM SWAR `JsonTape` & RFC 8785 JCS | [`jsonlatch`](https://crates.io/crates/jsonlatch) (`v0.1.0`) |
+| [`latticelatch`](https://github.com/sektronium/latticelatch) | Fail-closed monotonic policy lattice (`Allow < RequireApproval < Deny`) | [`latticelatch`](https://crates.io/crates/latticelatch) (`v0.1.0`) |
+| [`selektron`](https://github.com/sektronium/selektron) | Policy engine, MCP governance & verification orchestrator | [GitHub Releases](https://github.com/sektronium/selektron/releases) (`v0.1.0`) |
+<!-- ECOSYSTEM:END -->
 ---
 
 ## License & attribution
