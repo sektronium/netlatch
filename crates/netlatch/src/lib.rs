@@ -144,6 +144,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "socket() unsupported under Miri isolation")]
     fn connect_tcp_loopback_opt_in_succeeds_while_public_only_blocks() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
