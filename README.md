@@ -14,7 +14,15 @@
 Extracted from [`selektron`](https://github.com/sektronium/selektron) as standalone, reusable infrastructure primitives for webhooks, crawlers, AI/MCP gateways, and outbound HTTP proxies.
 
 > **Maturity & honest scope (`v0.1.0` — Initial Release, `2026-12-10`).**
-> `netlatch` is a focused network-egress boundary library, not a full HTTP client or WAF. Kani/CBMC symbolic proofs cover the `#![no_std]` IPv4/IPv6 classification kernel (`netlatch-ip`); URL parsing and socket pinning in `netlatch` are covered by unit tests, `clippy -D warnings`, and `rustdoc -D warnings`. See [`docs/LIMITS.md`](docs/LIMITS.md) and [`docs/SCOREBOARD.md`](docs/SCOREBOARD.md).
+> `netlatch` is a focused network-egress boundary library, not a full HTTP client or WAF. Kani/CBMC symbolic proofs cover part of the `#![no_std]` IPv4/IPv6 classification kernel (`netlatch-ip` only, 1/2 crates; assertions in this tree cover all 20/20 IPv4 and 18/18 IPv6 IANA intervals, though Kani has not been executed on this tree; string parsers are not covered); URL parsing and socket pinning in `netlatch` are covered by unit tests, `clippy -D warnings`, and `rustdoc -D warnings`. See [`docs/LIMITS.md`](docs/LIMITS.md) and [`docs/SCOREBOARD.md`](docs/SCOREBOARD.md).
+> **Sandbox divergence (2026-12-11, unpublished).** This tree carries local
+> sandbox corrections that are **not** in the published `v0.1.0` crates.io
+> release and have not been committed, pushed, or published; the commit each
+> published `0.1.0` artifact was built from is not recorded in this repo.
+> Sandbox fixes: `parse_url` fail-closed on obfuscated/invalid hosts (no obfuscated spelling is stored as an ordinary hostname), redacted errors, `PinPolicy` allow/deny rules. Kani/Miri/`cargo-deny` figures below are historical local runs
+> (2026-12-10), not CI gates proven on a runner; any CI job prepared for
+> them is likewise not proven on a runner.
+
 
 ---
 
@@ -22,7 +30,7 @@ Extracted from [`selektron`](https://github.com/sektronium/selektron) as standal
 
 | Crate | Profile | External dependencies | Role |
 | --- | --- | --- | --- |
-| [`netlatch-ip`](crates/netlatch-ip/Cargo.toml) | `#![no_std]` | **0** | Deterministic IANA IPv4/IPv6 & CIDR classification (`O(1)` IPv4 LUT), lenient `inet_aton` parsing, RFC 4291 IPv4-mapped & RFC 6052 NAT64 re-evaluation, **4 Kani/CBMC symbolic proofs** |
+| [`netlatch-ip`](crates/netlatch-ip/Cargo.toml) | `#![no_std]` | **0** | Deterministic IANA IPv4/IPv6 & CIDR classification (`O(1)` IPv4 LUT), lenient `inet_aton` parsing, RFC 4291 IPv4-mapped & RFC 6052 NAT64 re-evaluation, **6 Kani/CBMC harnesses (expanded, not yet Kani-executed)** |
 | [`netlatch`](crates/netlatch/Cargo.toml) | `std` (re-exports `netlatch-ip`) | **0** by default (optional `ureq`) | Strict `http`/`https` URL parser, same-origin guard, `PinnedResolver` + `PinPolicy::public_only()` (blocks CWE-367 DNS-rebinding TOCTOU), direct `connect_tcp`, optional `ureq::Resolver` + `redirects(0)` |
 
 ---
@@ -31,11 +39,11 @@ Extracted from [`selektron`](https://github.com/sektronium/selektron) as standal
 
 | Layer | Evidence & Command | Measured Result |
 | --- | --- | --- |
-| **Symbolic model checking (`netlatch-ip`)** | `cargo kani -p netlatch-ip` (4 harnesses: all $2^{32}$ IPv4, all $2^{128}$ IPv6, RFC 4291 mapped & RFC 6052 NAT64 non-bypass, CIDR public monotonicity) | **4/4 VERIFIED** (`0` of `1,223` CBMC checks failed; `92.9s` total) |
-| **Memory / UB (`netlatch-ip`)** | `cargo +nightly miri test -p netlatch-ip` | **16/16 passed** (`exit 0`, zero UB) |
-| **Workspace tests & docs** | `cargo test --workspace --all-features` & `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features` | **22/22 passed** (unit + doctests, `0` warnings) |
+| **Symbolic model checking (`netlatch-ip`)** | `cargo kani -p netlatch-ip` (6 harnesses over all $2^{32}$ IPv4 / $2^{128}$ IPv6 inputs, asserting totality/dispatch, embedded-IPv4 non-bypass, CIDR monotonicity, and non-publicness for all 20/20 IPv4 and 18/18 IPv6 IANA intervals plus SIIT (expanded in this sandbox tree; the historical verified run asserted only 11/20 and 7/18, and Kani has not been executed on the expanded harnesses)) | Historical local run: **4/4 VERIFIED** (`0` of `1,223` CBMC checks failed; `92.9s`); not a CI gate proven on a runner |
+| **Memory / UB (`netlatch-ip`)** | `cargo +nightly miri test -p netlatch-ip` | Historical local run: **16/16 passed** (`exit 0`, zero UB); not CI-proven on a runner |
+| **Workspace tests & docs** | `cargo test --workspace --all-features` & `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features` | Published `v0.1.0`: **22/22 passed**. This sandbox tree: **27/27** locally |
 | **Compiler & lint discipline** | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, `unwrap`/`expect`/`panic` denied in production |
-| **Supply-chain audit** | `cargo deny check` (`all-features = true`) | `advisories ok, bans ok, licenses ok, sources ok` |
+| **Supply-chain audit** | `cargo deny check` (`all-features = true`) | Historical local run: `advisories ok, bans ok, licenses ok, sources ok`; not a CI gate proven on a runner |
 
 ---
 
@@ -94,6 +102,12 @@ let _ = Duration::from_secs(5); // pass to resolver.connect_tcp(timeout)
 ```
 
 ### 3. Hardened `ureq` HTTP client (`features = ["ureq"]`)
+
+The compilable version of this snippet is
+[`crates/netlatch/examples/ureq_pinned.rs`](crates/netlatch/examples/ureq_pinned.rs)
+(`cargo check -p netlatch --features ureq --example ureq_pinned`); it is
+shown `ignore`d here only because the README is not a doctest and running
+it would perform real DNS + HTTPS to the target (F-DOC-05).
 
 ```rust,ignore
 use netlatch::{build_pinned_agent, PinPolicy, PinnedResolver};

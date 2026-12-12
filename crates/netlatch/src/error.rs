@@ -8,14 +8,23 @@ use std::net::IpAddr;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The URL or endpoint failed strict fail-closed validation.
+    /// The URL or endpoint failed strict fail-closed validation. The
+    /// message names only the reason; it never echoes the raw URL,
+    /// userinfo, or query (F-LEAK-01).
     InvalidUrl(String),
     /// A relative or absolute endpoint violated strict same-origin (scheme, host, port).
     CrossOrigin {
         /// Expected origin (`scheme://host:port`).
         expected: String,
-        /// Observed endpoint string.
+        /// Observed origin (`scheme://host:port`), redacted: never the raw
+        /// endpoint, so userinfo/query/fragment cannot leak (F-LEAK-01).
         actual: String,
+    },
+    /// Target host is denied by name in the [`crate::PinPolicy`]
+    /// (`with_deny_host`), regardless of what it resolves to (NET-02).
+    HostBlocked {
+        /// Normalized denied host string.
+        host: String,
     },
     /// Target resolved to (or explicitly named) a non-allowed IP address.
     SsrfBlocked {
@@ -44,7 +53,13 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidUrl(msg) => write!(f, "invalid URL: {msg}"),
             Self::CrossOrigin { expected, actual } => {
-                write!(f, "endpoint {actual:?} is not same-origin as {expected}")
+                write!(
+                    f,
+                    "endpoint origin {actual} is not same-origin as {expected}"
+                )
+            }
+            Self::HostBlocked { host } => {
+                write!(f, "SSRF blocked: host {host:?} is denied by policy")
             }
             Self::SsrfBlocked { host, ip, class } => {
                 write!(

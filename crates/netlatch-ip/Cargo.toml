@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Deterministic IANA special-purpose IPv4/IPv6 and CIDR SSRF classification (no_std, zero dependencies, Kani-verified)"
+description = "Deterministic IANA special-purpose IPv4/IPv6 and CIDR SSRF classification (no_std, zero dependencies, Kani harnesses)"
 keywords = ["ssrf", "ip", "cidr", "no-std", "security"]
 categories = ["network-programming", "no-std"]
 

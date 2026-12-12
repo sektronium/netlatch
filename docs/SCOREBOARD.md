@@ -1,7 +1,12 @@
 # netlatch v0.1.0 — Verification Scoreboard
 
 Measured on `2026-12-10` (`Intel Core i5-1145G7 @ 2.60GHz`, WSL2 Linux `6.6.87`,
-Rust `1.100.0`, `Kani 0.68.0` / `CBMC 6.11.0`).
+Rust `1.100.0`, `Kani 0.68.0` / `CBMC 6.11.0`) on the published `v0.1.0`
+baseline. Historical local runs — not CI gates proven on a runner. This
+sandbox tree (2026-12-11, unpublished) has a 27/27 local workspace suite and
+corrections the published crates do not contain. The historical Kani run asserted a subset of IANA intervals (11/20 IPv4,
+7/18 IPv6); this tree's harnesses assert 20/20 and 18/18 plus SIIT but
+Kani has not been executed on them.
 
 ## 1. Symbolic Model Checking (`cargo kani -p netlatch-ip`)
 
@@ -15,6 +20,6 @@ Rust `1.100.0`, `Kani 0.68.0` / `CBMC 6.11.0`).
 ## 2. Undefined Behavior & Static Gates
 
 - **Miri (`cargo +nightly miri test -p netlatch-ip`):** `16/16` passed (`exit 0`, zero UB).
-- **Test suite (`cargo test --workspace --all-features`):** `22/22` passed (`16` in `netlatch-ip`, `5` in `netlatch`, `1` doctest).
+- **Test suite (`cargo test --workspace --all-features`):** `22/22` passed at measurement time (`16` in `netlatch-ip`, `5` in `netlatch`, `1` doctest); `27/27` in this sandbox tree.
 - **Supply-chain (`cargo deny check` with `all-features = true`):** `advisories ok, bans ok, licenses ok, sources ok`.
 - **Linting:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, `clippy::{unwrap_used, expect_used, panic} = "deny"`, `RUSTDOCFLAGS="-D warnings"`.

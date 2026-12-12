@@ -490,7 +490,9 @@ pub fn classify_v4(addr: &Ipv4Addr) -> IpClass {
 /// Classify an IPv6 address. IPv4-mapped (`::ffff:0:0/96`),
 /// IPv4-translated (`::ffff:0:0:0/96`, RFC 2765 SIIT) and NAT64
 /// well-known (`64:ff9b::/96`) addresses have the embedded IPv4 address
-/// extracted and re-evaluated against all IPv4 ranges.
+/// extracted and re-evaluated against all IPv4 ranges. ISATAP
+/// (`<prefix>:0000:5efe:<ipv4>`, RFC 5214) is public only when both the
+/// native prefix and the embedded IPv4 are public (NL-SSRF-02).
 #[must_use]
 pub fn classify_v6(addr: &Ipv6Addr) -> IpClass {
     if let Some(v4) = addr.to_ipv4_mapped() {
@@ -509,13 +511,29 @@ pub fn classify_v6(addr: &Ipv6Addr) -> IpClass {
         let embedded = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
         return classify_v4(&embedded);
     }
+    // ISATAP (RFC 5214, NL-SSRF-02): interface identifier
+    // `0000:5efe:<ipv4>` under ANY 64-bit prefix. The embedded IPv4 is
+    // re-evaluated, but a non-public native prefix still wins: the result
+    // is public only when BOTH the prefix range and the embedded IPv4
+    // are public (e.g. `fe80::5efe:808:808` stays LinkLocal, while
+    // `::5efe:7f00:1` is Loopback, not Public).
+    let isatap_embedded = if octets[8..12] == [0, 0, 0x5e, 0xfe] {
+        Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ))
+    } else {
+        None
+    };
     let value = u128::from(*addr);
     for (first, last, class) in V6_NONPUBLIC {
         if value >= *first && value <= *last {
             return *class;
         }
     }
-    IpClass::Public
+    match isatap_embedded {
+        Some(embedded) => classify_v4(&embedded),
+        None => IpClass::Public,
+    }
 }
 
 /// Classify any IP address.
@@ -554,7 +572,7 @@ pub fn parse_ip(input: &str) -> Result<IpAddr, ParseIpError> {
 #[must_use]
 pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() > 45 {
+    if bytes.is_empty() || bytes.len() > 64 {
         return None;
     }
     // V11-PERF: every valid IPv4 / inet_aton literal starts with an ASCII digit
@@ -616,30 +634,75 @@ pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
 /// Parse one `inet_aton` numeric component in decimal, `0x`/`0X` hex, or
 /// leading-`0` octal. Leading `+`/`-` and whitespace are rejected; invalid
 /// octal digits (`8`/`9`) fail closed.
+/// Parse an IPv4 literal reading every part strictly as decimal (1..=4 parts).
+/// Paired with [`parse_ip_lenient`] to fail closed on octal/decimal differentials
+/// (`010.0.0.1`, `02852039166`, Rodadas 3 & 7).
+#[must_use]
+pub fn parse_ipv4_decimal(input: &str) -> Option<Ipv4Addr> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let mut parts = [""; 4];
+    let mut count = 0;
+    for part in input.split('.') {
+        if count >= 4 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts[count] = part;
+        count += 1;
+    }
+    let mut value: u32 = 0;
+    for (i, part) in parts[..count].iter().enumerate() {
+        let mut n: u64 = 0;
+        for b in part.bytes() {
+            let digit = u64::from(b - b'0');
+            n = n.checked_mul(10)?.checked_add(digit)?;
+            if n > u64::from(u32::MAX) {
+                return None;
+            }
+        }
+        let n = u32::try_from(n).ok()?;
+        if i + 1 < count {
+            if n > 255 {
+                return None;
+            }
+            value |= n << (24 - 8 * i);
+        } else {
+            let remaining_bytes = 4 - i;
+            let limit: u64 = 1u64 << (8 * remaining_bytes);
+            if u64::from(n) >= limit {
+                return None;
+            }
+            value |= n;
+        }
+    }
+    Some(Ipv4Addr::from(value))
+}
+
 fn parse_inet_aton_part(s: &str) -> Option<u32> {
     if s.is_empty() {
         return None;
     }
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        // W1-HIGH-3: per WHATWG IPv4 number parser, bare `0x`/`0X` evaluates to 0.
+    let (digits, radix) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         if hex.is_empty() {
             return Some(0);
         }
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        u32::from_str_radix(hex, 16).ok()
+        (hex, 16u64)
     } else if s.len() > 1 && s.starts_with('0') {
-        if !s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-            return None;
-        }
-        u32::from_str_radix(s, 8).ok()
+        (s, 8u64)
     } else {
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
+        (s, 10u64)
+    };
+    let mut value: u64 = 0;
+    for b in digits.bytes() {
+        let digit = u64::from((b as char).to_digit(radix as u32)?);
+        value = value.checked_mul(radix)?.checked_add(digit)?;
+        if value > u64::from(u32::MAX) {
             return None;
         }
-        s.parse::<u32>().ok()
     }
+    u32::try_from(value).ok()
 }
 
 /// Classify an IP address given as a string (standard notation only; see
@@ -827,6 +890,46 @@ fn v4_range_blocking_class(first: u32, last: u32) -> IpClass {
 /// checked, plus the IPv4 intervals expanded into the IPv4-mapped,
 /// IPv4-translated and NAT64 spaces (so a range spanning those embeddings
 /// is judged by the embedded IPv4 class).
+/// Lowest ISATAP address (`<prefix64>:0000:5efe:<non-public ipv4>`) inside
+/// `[first, last]`, if any (NL-SSRF-02). ISATAP space is strided (one
+/// block per 64-bit prefix), so this checks the two edge prefixes by
+/// interval overlap and, when a whole interior prefix exists, its first
+/// ISATAP block (embedded `0.0.0.0`, the lowest non-public IPv4).
+fn lowest_isatap_nonpublic(first: u128, last: u128) -> Option<u128> {
+    const MARKER: u128 = 0x5efe << 32;
+    let mut best: Option<u128> = None;
+    let mut consider = |candidate: u128| {
+        if best.is_none_or(|b| candidate < b) {
+            best = Some(candidate);
+        }
+    };
+    let p_first = first >> 64;
+    let p_last = last >> 64;
+    for p in [p_first, p_last] {
+        let block_first = (p << 64) | MARKER;
+        let block_last = block_first | 0xffff_ffff;
+        if overlaps(first, last, block_first, block_last) {
+            let lo = first.max(block_first) as u32;
+            let hi = last.min(block_last) as u32;
+            for (r_first, r_last, _) in V4_NONPUBLIC {
+                if overlaps(
+                    u128::from(lo),
+                    u128::from(hi),
+                    u128::from(*r_first),
+                    u128::from(*r_last),
+                ) {
+                    consider(block_first | u128::from(lo.max(*r_first)));
+                }
+            }
+        }
+    }
+    if p_last > p_first + 1 {
+        // Interior prefix: its whole ISATAP block is inside the range.
+        consider(((p_first + 1) << 64) | MARKER);
+    }
+    best
+}
+
 fn v6_range_blocking_class(first: u128, last: u128) -> IpClass {
     let mut lowest: Option<u128> = None;
     let consider = |r_first: u128, r_last: u128, lowest: &mut Option<u128>| {
@@ -859,6 +962,11 @@ fn v6_range_blocking_class(first: u128, last: u128) -> IpClass {
             TRANSLATED_BASE | u128::from(*r_last),
             &mut lowest,
         );
+    }
+    if let Some(isatap) = lowest_isatap_nonpublic(first, last) {
+        if lowest.is_none_or(|b| isatap < b) {
+            lowest = Some(isatap);
+        }
     }
     match lowest {
         Some(addr) => classify_v6(&Ipv6Addr::from(addr)),
@@ -911,9 +1019,15 @@ pub fn classify_ip_or_cidr_lenient(input: &str) -> Result<IpClass, ParseIpError>
     if input.contains('/') {
         parse_cidr(input).map(|cidr| classify_cidr(&cidr))
     } else {
-        parse_ip_lenient(input)
-            .map(|ip| classify(&ip))
-            .ok_or(ParseIpError::InvalidIp)
+        let lenient = parse_ip_lenient(input).map(|ip| classify(&ip));
+        let decimal = parse_ipv4_decimal(input).map(|v4| classify(&IpAddr::V4(v4)));
+        match (lenient, decimal) {
+            (Some(c), _) if !c.is_public() => Ok(c),
+            (_, Some(d)) if !d.is_public() => Ok(d),
+            (Some(c), _) => Ok(c),
+            (None, Some(d)) => Ok(d),
+            (None, None) => Err(ParseIpError::InvalidIp),
+        }
     }
 }
 
@@ -1013,6 +1127,33 @@ mod tests {
         assert_eq!(classify(&v6("::192.0.2.1")), IpClass::Reserved); // ::/96 deprecated
     }
 
+    // NL-SSRF-02: ISATAP IID `0000:5efe:<ipv4>` is unfolded under any
+    // prefix; public only when prefix AND embedded IPv4 are public.
+    #[test]
+    fn nl_ssrf02_isatap_unfolded() {
+        assert_eq!(classify(&v6("::5efe:7f00:1")), IpClass::Loopback);
+        assert_eq!(classify(&v6("::5efe:a00:1")), IpClass::Private);
+        assert_eq!(classify(&v6("::5efe:a9fe:a9fe")), IpClass::Metadata);
+        assert_eq!(classify(&v6("::5efe:808:808")), IpClass::Public);
+        // Public native prefix + private embedded -> embedded wins.
+        assert_eq!(classify(&v6("2606:4700::5efe:7f00:1")), IpClass::Loopback);
+        assert_eq!(classify(&v6("2606:4700::5efe:808:808")), IpClass::Public);
+        // Non-public native prefix + public embedded -> prefix wins.
+        assert_eq!(classify(&v6("fe80::5efe:808:808")), IpClass::LinkLocal);
+        assert_eq!(classify(&v6("fd00::5efe:808:808")), IpClass::Private);
+        // Near-miss IIDs are not ISATAP.
+        assert_eq!(classify(&v6("2606:4700::5eff:7f00:1")), IpClass::Public);
+        assert_eq!(classify(&v6("2606:4700::1:5efe:7f00:1")), IpClass::Public);
+        // CIDR: a public /32 still contains ISATAP loopback members.
+        assert!(!is_cidr_public(&parse_cidr("2606:4700::/32").unwrap()));
+        assert!(!is_cidr_public(
+            &parse_cidr("2606:4700::0:5efe:0:0/112").unwrap()
+        ));
+        assert!(is_cidr_public(
+            &parse_cidr("2606:4700::0:5efe:808:0/120").unwrap()
+        ));
+    }
+
     #[test]
     fn ula_is_private() {
         assert_eq!(classify(&v6("fc00::1")), IpClass::Private);
@@ -1087,6 +1228,35 @@ mod tests {
         assert_eq!(parse_ip_lenient("0x7f.1"), Some(v4("127.0.0.1")));
         assert_eq!(parse_ip_lenient("0177.1"), Some(v4("127.0.0.1")));
         assert_eq!(parse_ip_lenient("017700000001"), Some(v4("127.0.0.1")));
+        assert_eq!(
+            parse_ip_lenient("0025177524776"),
+            Some(v4("169.254.169.254"))
+        );
+        assert_eq!(
+            parse_ip_lenient("00025177524776"),
+            Some(v4("169.254.169.254"))
+        );
+        assert_eq!(
+            parse_ip_lenient("0x0000a9fea9fe"),
+            Some(v4("169.254.169.254"))
+        );
+        assert_eq!(parse_ip_lenient("0177254200376"), None);
+        assert_eq!(
+            parse_ipv4_decimal("010.0.0.1"),
+            Some(Ipv4Addr::new(10, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_ipv4_decimal("002852039166"),
+            Some(Ipv4Addr::new(169, 254, 169, 254))
+        );
+        assert_eq!(
+            classify_ip_or_cidr_lenient("010.0.0.1"),
+            Ok(IpClass::Private)
+        );
+        assert_eq!(
+            classify_ip_or_cidr_lenient("0025177524776"),
+            Ok(IpClass::Metadata)
+        );
         assert_eq!(parse_ip_lenient("1.2.3"), Some(v4("1.2.0.3")));
         assert_eq!(parse_ip_lenient("example.com"), None);
         assert_eq!(parse_ip_lenient(""), None);
@@ -1258,106 +1428,277 @@ mod tests {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{classify, classify_v4, classify_v6, is_public, IpClass};
+    //! SLK-15/F-KANI-2: every interval of both IANA tables carries its own
+    //! assertion below, written as literal ranges independent of
+    //! `V4_NONPUBLIC`/`V6_NONPUBLIC` -- deleting an interval from a table
+    //! (e.g. 198.18.0.0/15) must make the corresponding harness fail.
+    //! Coverage: IPv4 20/20 intervals, IPv6 18/18 intervals, plus the
+    //! mapped/NAT64/SIIT embeddings, CIDR monotonicity in both directions,
+    //! and parse/CIDR spot checks. Kani itself is pinned in CI
+    //! (kani-verifier 0.68.0); these harnesses are not proven until that
+    //! job runs green on a runner.
+    use super::{
+        classify, classify_cidr, classify_v4, classify_v6, is_cidr_public, is_public, parse_cidr,
+        parse_ip_lenient, Cidr, IpClass, ParseIpError,
+    };
     use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    /// Exhaustive symbolic proof over all 2^32 IPv4 addresses.
+    /// Exhaustive symbolic proof over all 2^32 IPv4 addresses: dispatch
+    /// coherence plus one exact-class assertion per IANA interval (20/20).
     #[kani::proof]
     fn prove_ipv4_totality_and_iana_boundaries() {
         let bits: u32 = kani::any();
         let ip = Ipv4Addr::from(bits);
         let cls = classify_v4(&ip);
         let addr = IpAddr::V4(ip);
-
         assert_eq!(classify(&addr), cls);
         assert_eq!(is_public(&addr), matches!(cls, IpClass::Public));
-
-        let oct = ip.octets();
-        let is_unspecified = oct[0] == 0;
-        let is_private_10 = oct[0] == 10;
-        let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
-        let is_loopback = oct[0] == 127;
-        let is_link_local = oct[0] == 169 && oct[1] == 254;
-        let is_metadata = oct == [169, 254, 169, 254];
-        let is_private_172 = oct[0] == 172 && (oct[1] & 0b1111_0000) == 16;
-        let is_private_192 = oct[0] == 192 && oct[1] == 168;
-        let is_multicast = (oct[0] & 0b1111_0000) == 224;
-        let is_reserved = (oct[0] & 0b1111_0000) == 240;
-
-        if is_metadata {
+        // 0.0.0.0/32 -> Unspecified
+        if bits >= 0x0000_0000 && bits <= 0x0000_0000 {
+            assert_eq!(cls, IpClass::Unspecified);
+        }
+        // 0.0.0.0/8 -> Reserved
+        if bits >= 0x0000_0000 && bits <= 0x00ff_ffff && bits != 0 {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 10.0.0.0/8 -> Private
+        if bits >= 0x0a00_0000 && bits <= 0x0aff_ffff {
+            assert_eq!(cls, IpClass::Private);
+        }
+        // 100.64.0.0/10 -> Cgnat
+        if bits >= 0x6440_0000 && bits <= 0x647f_ffff {
+            assert_eq!(cls, IpClass::Cgnat);
+        }
+        // 127.0.0.0/8 -> Loopback
+        if bits >= 0x7f00_0000 && bits <= 0x7fff_ffff {
+            assert_eq!(cls, IpClass::Loopback);
+        }
+        // 169.254.169.254/32 -> Metadata
+        if bits >= 0xa9fe_a9fe && bits <= 0xa9fe_a9fe {
             assert_eq!(cls, IpClass::Metadata);
         }
-        if is_unspecified
-            || is_private_10
-            || is_cgnat
-            || is_loopback
-            || is_link_local
-            || is_private_172
-            || is_private_192
-            || is_multicast
-            || is_reserved
-        {
-            assert!(!is_public(&addr));
+        // 169.254.0.0/16 -> LinkLocal
+        if bits >= 0xa9fe_0000 && bits <= 0xa9fe_ffff && bits != 0xa9fe_a9fe {
+            assert_eq!(cls, IpClass::LinkLocal);
+        }
+        // 172.16.0.0/12 -> Private
+        if bits >= 0xac10_0000 && bits <= 0xac1f_ffff {
+            assert_eq!(cls, IpClass::Private);
+        }
+        // 192.0.0.0/24 -> Reserved
+        if bits >= 0xc000_0000 && bits <= 0xc000_00ff {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 192.0.2.0/24 -> Documentation
+        if bits >= 0xc000_0200 && bits <= 0xc000_02ff {
+            assert_eq!(cls, IpClass::Documentation);
+        }
+        // 192.31.196.0/24 -> Reserved
+        if bits >= 0xc01f_c400 && bits <= 0xc01f_c4ff {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 192.52.193.0/24 -> Reserved
+        if bits >= 0xc034_c100 && bits <= 0xc034_c1ff {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 192.88.99.0/24 -> Reserved
+        if bits >= 0xc058_6300 && bits <= 0xc058_63ff {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 192.168.0.0/16 -> Private
+        if bits >= 0xc0a8_0000 && bits <= 0xc0a8_ffff {
+            assert_eq!(cls, IpClass::Private);
+        }
+        // 192.175.48.0/24 -> Reserved
+        if bits >= 0xc0af_3000 && bits <= 0xc0af_30ff {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 198.18.0.0/15 -> Benchmarking
+        if bits >= 0xc612_0000 && bits <= 0xc613_ffff {
+            assert_eq!(cls, IpClass::Benchmarking);
+        }
+        // 198.51.100.0/24 -> Documentation
+        if bits >= 0xc633_6400 && bits <= 0xc633_64ff {
+            assert_eq!(cls, IpClass::Documentation);
+        }
+        // 203.0.113.0/24 -> Documentation
+        if bits >= 0xcb00_7100 && bits <= 0xcb00_71ff {
+            assert_eq!(cls, IpClass::Documentation);
+        }
+        // 224.0.0.0/4 -> Multicast
+        if bits >= 0xe000_0000 && bits <= 0xefff_ffff {
+            assert_eq!(cls, IpClass::Multicast);
+        }
+        // 240.0.0.0/4 -> Reserved
+        if bits >= 0xf000_0000 && bits <= 0xffff_ffff {
+            assert_eq!(cls, IpClass::Reserved);
         }
     }
 
-    /// Exhaustive symbolic proof over all 2^128 IPv6 addresses.
+    /// Exhaustive symbolic proof over all 2^128 IPv6 addresses: dispatch
+    /// coherence plus one exact-class assertion per IANA interval (18/18).
+    /// Embedded-IPv4 forms (mapped/NAT64/SIIT) are proven separately below;
+    /// none of them falls inside the native intervals asserted here.
     #[kani::proof]
     fn prove_ipv6_totality_and_iana_boundaries() {
         let bits: u128 = kani::any();
         let ip = Ipv6Addr::from(bits);
         let cls = classify_v6(&ip);
         let addr = IpAddr::V6(ip);
-
         assert_eq!(classify(&addr), cls);
         assert_eq!(is_public(&addr), matches!(cls, IpClass::Public));
-
-        let seg = ip.segments();
-        let is_unspec = bits == 0;
-        let is_loopback = bits == 1;
-        let is_ula = (seg[0] & 0xfe00) == 0xfc00;
-        let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
-        let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
-        let is_multicast = (seg[0] & 0xff00) == 0xff00;
-        let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
-
-        if is_unspec
-            || is_loopback
-            || is_ula
-            || is_link_local
-            || is_site_local
-            || is_multicast
-            || is_doc
+        // ::1/128 -> Loopback
+        if bits >= 0x0000_0000_0000_0000_0000_0000_0000_0001
+            && bits <= 0x0000_0000_0000_0000_0000_0000_0000_0001
         {
-            assert!(!is_public(&addr));
+            assert_eq!(cls, IpClass::Loopback);
+        }
+        // ::/128 -> Unspecified
+        if bits >= 0x0000_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0x0000_0000_0000_0000_0000_0000_0000_0000
+        {
+            assert_eq!(cls, IpClass::Unspecified);
+        }
+        // ::/96 -> Reserved
+        if bits >= 0x0000_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0x0000_0000_0000_0000_0000_0000_ffff_ffff
+            && bits > 1
+        {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 100::/64 -> Discard
+        if bits >= 0x0100_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0x0100_0000_0000_0000_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Discard);
+        }
+        // 2001::/32 -> Reserved
+        if bits >= 0x2001_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0x2001_0000_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 2001:2::/48 -> Benchmarking
+        if bits >= 0x2001_0002_0000_0000_0000_0000_0000_0000
+            && bits <= 0x2001_0002_0000_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Benchmarking);
+        }
+        // 2001:10::/28 -> Reserved
+        if bits >= 0x2001_0010_0000_0000_0000_0000_0000_0000
+            && bits <= 0x2001_001f_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 2001:20::/28 -> Reserved
+        if bits >= 0x2001_0020_0000_0000_0000_0000_0000_0000
+            && bits <= 0x2001_002f_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 2001::/23 -> Reserved
+        if bits >= 0x2001_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0x2001_01ff_ffff_ffff_ffff_ffff_ffff_ffff
+            && !(bits >= 0x2001_0002_0000_0000_0000_0000_0000_0000
+                && bits <= 0x2001_0002_0000_ffff_ffff_ffff_ffff_ffff)
+        {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 2001:db8::/32 -> Documentation
+        if bits >= 0x2001_0db8_0000_0000_0000_0000_0000_0000
+            && bits <= 0x2001_0db8_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Documentation);
+        }
+        // 3fff::/20 -> Documentation
+        if bits >= 0x3fff_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0x3fff_0fff_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Documentation);
+        }
+        // 2002::/16 -> Reserved
+        if bits >= 0x2002_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0x2002_ffff_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 5f00::/16 -> Reserved
+        if bits >= 0x5f00_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0x5f00_ffff_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // 64:ff9b:1::/48 -> Reserved
+        if bits >= 0x0064_ff9b_0001_0000_0000_0000_0000_0000
+            && bits <= 0x0064_ff9b_0001_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // fc00::/7 -> Private
+        if bits >= 0xfc00_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0xfdff_ffff_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Private);
+        }
+        // fe80::/10 -> LinkLocal
+        if bits >= 0xfe80_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0xfebf_ffff_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::LinkLocal);
+        }
+        // fec0::/10 -> Reserved
+        if bits >= 0xfec0_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0xfeff_ffff_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Reserved);
+        }
+        // ff00::/8 -> Multicast
+        if bits >= 0xff00_0000_0000_0000_0000_0000_0000_0000
+            && bits <= 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff
+        {
+            assert_eq!(cls, IpClass::Multicast);
         }
     }
 
     /// Exhaustive symbolic proof over all 2^32 IPv4 addresses wrapped in
-    /// RFC 4291 IPv4-mapped (::ffff:0:0/96) and RFC 6052 NAT64 (64:ff9b::/96).
+    /// RFC 4291 IPv4-mapped (::ffff:0:0/96), RFC 6052 NAT64 (64:ff9b::/96)
+    /// and RFC 2765 IPv4-translated/SIIT (::ffff:0:0:0/96, F-KANI-3):
+    /// the embedded address is re-evaluated, exact class included.
     #[kani::proof]
     fn prove_embedded_ipv4_non_bypass_in_ipv6() {
         let v4_bits: u32 = kani::any();
         let v4 = Ipv4Addr::from(v4_bits);
+        let v4_cls = classify_v4(&v4);
         let v4_pub = is_public(&IpAddr::V4(v4));
 
-        let mapped_bits: u128 = (0xffffu128 << 32) | (v4_bits as u128);
-        let mapped = Ipv6Addr::from(mapped_bits);
+        let mapped = Ipv6Addr::from((0xffffu128 << 32) | (v4_bits as u128));
+        assert_eq!(classify_v6(&mapped), v4_cls);
         assert_eq!(is_public(&IpAddr::V6(mapped)), v4_pub);
 
-        let nat64_bits: u128 = (0x0064_ff9bu128 << 96) | (v4_bits as u128);
-        let nat64 = Ipv6Addr::from(nat64_bits);
+        let nat64 = Ipv6Addr::from((0x0064_ff9bu128 << 96) | (v4_bits as u128));
+        assert_eq!(classify_v6(&nat64), v4_cls);
         assert_eq!(is_public(&IpAddr::V6(nat64)), v4_pub);
+
+        // SIIT translated form: group 4 is 0xffff, group 5 is 0x0000.
+        let translated = Ipv6Addr::from((0xffffu128 << 48) | (v4_bits as u128));
+        assert_eq!(classify_v6(&translated), v4_cls);
+        assert_eq!(is_public(&IpAddr::V6(translated)), v4_pub);
+
+        // ISATAP (NL-SSRF-02): zero prefix gives the embedded class
+        // exactly; a link-local prefix stays LinkLocal for every
+        // embedded IPv4 (native prefix wins when non-public).
+        let isatap = Ipv6Addr::from((0x5efeu128 << 32) | (v4_bits as u128));
+        assert_eq!(classify_v6(&isatap), v4_cls);
+        let isatap_ll =
+            Ipv6Addr::from((0xfe80u128 << 112) | (0x5efeu128 << 32) | (v4_bits as u128));
+        assert_eq!(classify_v6(&isatap_ll), IpClass::LinkLocal);
     }
 
-    /// Exhaustive symbolic proof of CIDR public monotonicity:
-    /// if `is_cidr_public(&cidr)` holds, then EVERY IP address contained in
-    /// that CIDR range MUST also satisfy `is_public(&ip)`.
+    /// CIDR public monotonicity: if `is_cidr_public(&cidr)` holds, then
+    /// EVERY IP address contained in that CIDR range MUST also satisfy
+    /// `is_public(&ip)`.
     #[kani::proof]
     fn prove_cidr_public_monotonicity() {
-        use super::{is_cidr_public, Cidr};
-
-        // IPv4 CIDR monotonicity over all (base, prefix_len, member_offset)
         let base_v4: u32 = kani::any();
         let prefix_v4: u8 = kani::any();
         kani::assume(prefix_v4 <= 32);
@@ -1365,20 +1706,18 @@ mod kani_proofs {
             addr: IpAddr::V4(Ipv4Addr::from(base_v4)),
             prefix_len: prefix_v4,
         };
-        {
-            if is_cidr_public(&cidr) {
-                let mask: u32 = if prefix_v4 == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - prefix_v4)
-                };
-                let host_bits: u32 = kani::any();
-                let member = (base_v4 & mask) | (host_bits & !mask);
-                assert!(is_public(&IpAddr::V4(Ipv4Addr::from(member))));
-            }
+        if is_cidr_public(&cidr) {
+            let mask: u32 = if prefix_v4 == 0 {
+                0
+            } else {
+                !0u32 << (32 - prefix_v4)
+            };
+            let host_bits: u32 = kani::any();
+            let member = (base_v4 & mask) | (host_bits & !mask);
+            assert!(is_public(&IpAddr::V4(Ipv4Addr::from(member))));
+            assert!(cidr.contains(&IpAddr::V4(Ipv4Addr::from(member))));
         }
 
-        // IPv6 CIDR monotonicity over all (base, prefix_len, member_offset)
         let base_v6: u128 = kani::any();
         let prefix_v6: u8 = kani::any();
         kani::assume(prefix_v6 <= 128);
@@ -1386,17 +1725,85 @@ mod kani_proofs {
             addr: IpAddr::V6(Ipv6Addr::from(base_v6)),
             prefix_len: prefix_v6,
         };
-        {
-            if is_cidr_public(&cidr) {
-                let mask: u128 = if prefix_v6 == 0 {
-                    0
-                } else {
-                    !0u128 << (128 - prefix_v6)
-                };
-                let host_bits: u128 = kani::any();
-                let member = (base_v6 & mask) | (host_bits & !mask);
-                assert!(is_public(&IpAddr::V6(Ipv6Addr::from(member))));
+        if is_cidr_public(&cidr) {
+            let mask: u128 = if prefix_v6 == 0 {
+                0
+            } else {
+                !0u128 << (128 - prefix_v6)
+            };
+            let host_bits: u128 = kani::any();
+            let member = (base_v6 & mask) | (host_bits & !mask);
+            assert!(is_public(&IpAddr::V6(Ipv6Addr::from(member))));
+            assert!(cidr.contains(&IpAddr::V6(Ipv6Addr::from(member))));
+        }
+    }
+
+    /// Converse direction (F-KANI-4): a CIDR containing a non-public member
+    /// is never public, and `Cidr::new` accepts exactly the in-range
+    /// prefix lengths for each family.
+    #[kani::proof]
+    fn prove_cidr_nonpublic_member_blocks_public() {
+        let base_v4: u32 = kani::any();
+        let prefix_v4: u8 = kani::any();
+        let built = Cidr::new(IpAddr::V4(Ipv4Addr::from(base_v4)), prefix_v4);
+        assert_eq!(built.is_ok(), prefix_v4 <= 32);
+        if let Ok(cidr) = built {
+            let mask: u32 = if prefix_v4 == 0 {
+                0
+            } else {
+                !0u32 << (32 - prefix_v4)
+            };
+            let host_bits: u32 = kani::any();
+            let member = IpAddr::V4(Ipv4Addr::from((base_v4 & mask) | (host_bits & !mask)));
+            assert!(cidr.contains(&member));
+            if !is_public(&member) {
+                assert!(!is_cidr_public(&cidr));
+                assert_ne!(classify_cidr(&cidr), IpClass::Public);
             }
         }
+
+        let base_v6: u128 = kani::any();
+        let prefix_v6: u8 = kani::any();
+        let built = Cidr::new(IpAddr::V6(Ipv6Addr::from(base_v6)), prefix_v6);
+        assert_eq!(built.is_ok(), prefix_v6 <= 128);
+        if let Ok(cidr) = built {
+            let mask: u128 = if prefix_v6 == 0 {
+                0
+            } else {
+                !0u128 << (128 - prefix_v6)
+            };
+            let host_bits: u128 = kani::any();
+            let member = IpAddr::V6(Ipv6Addr::from((base_v6 & mask) | (host_bits & !mask)));
+            assert!(cidr.contains(&member));
+            if !is_public(&member) {
+                assert!(!is_cidr_public(&cidr));
+                assert_ne!(classify_cidr(&cidr), IpClass::Public);
+            }
+        }
+    }
+
+    /// Concrete parse/CIDR spot checks under the verifier (the parsers take
+    /// `&str`, so symbolic input is out of scope here; fuzz + unit tests
+    /// cover the input space, this pins the SIIT and lenient-form verdicts).
+    #[kani::proof]
+    fn prove_parse_and_cidr_spot_checks() {
+        assert_eq!(
+            parse_ip_lenient("127.1"),
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+        );
+        assert_eq!(
+            parse_ip_lenient("0x7f.1"),
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+        );
+        assert_eq!(parse_ip_lenient("example.com"), None);
+        assert_eq!(
+            parse_cidr("198.18.0.0/15").map(|c| classify_cidr(&c)),
+            Ok(IpClass::Benchmarking)
+        );
+        assert_eq!(
+            parse_cidr("::ffff:0:7f00:0/112").map(|c| classify_cidr(&c)),
+            Ok(IpClass::Loopback)
+        );
+        assert_eq!(parse_cidr("10.0.0.0/33"), Err(ParseIpError::InvalidPrefix));
     }
 }
