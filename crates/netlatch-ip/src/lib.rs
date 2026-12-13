@@ -570,6 +570,21 @@ pub fn parse_ip(input: &str) -> Result<IpAddr, ParseIpError> {
 /// `"0177.0.0.1"`). Standard notation is tried first. Returns `None` for
 /// DNS names and anything unparsable.
 #[must_use]
+/// Find first occurrence of ASCII byte `needle` without calling
+/// `core::slice::memchr::memchr_aligned::runtime`, whose pointer-alignment loop
+/// causes unbounded CBMC unwinding under Kani on inputs >= 16 bytes.
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
     let bytes = input.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
@@ -579,7 +594,7 @@ pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
     // (`0..=9`), and every valid IPv6 literal contains `:`. Ordinary DNS
     // hostnames (`example.com`, `api.github.com`) fail in ~2 ns without
     // invoking `IpAddr::from_str` or `split('.')`.
-    if !bytes[0].is_ascii_digit() && !bytes.contains(&b':') {
+    if !bytes[0].is_ascii_digit() && find_byte(bytes, b':').is_none() {
         return None;
     }
     if let Ok(addr) = input.parse::<IpAddr>() {
@@ -587,7 +602,14 @@ pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
     }
     let mut parts = [""; 4];
     let mut count = 0;
-    for part in input.split('.') {
+    let mut _next = Some(input);
+    while let Some(_cur) = _next {
+        let (part, _tail) = match find_byte(_cur.as_bytes(), b'.') {
+            Some(i) => (&_cur[..i], Some(&_cur[i + 1..])),
+            None => (_cur, None),
+        };
+        _next = _tail;
+
         if count >= 4 || part.is_empty() {
             return None;
         }
@@ -645,7 +667,14 @@ pub fn parse_ipv4_decimal(input: &str) -> Option<Ipv4Addr> {
     }
     let mut parts = [""; 4];
     let mut count = 0;
-    for part in input.split('.') {
+    let mut _next = Some(input);
+    while let Some(_cur) = _next {
+        let (part, _tail) = match find_byte(_cur.as_bytes(), b'.') {
+            Some(i) => (&_cur[..i], Some(&_cur[i + 1..])),
+            None => (_cur, None),
+        };
+        _next = _tail;
+
         if count >= 4 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -836,7 +865,9 @@ pub fn parse_cidr(input: &str) -> Result<Cidr, ParseIpError> {
     if input.trim().is_empty() {
         return Err(ParseIpError::EmptyInput);
     }
-    let (addr_s, prefix_s) = input.split_once('/').ok_or(ParseIpError::InvalidCidr)?;
+    let (addr_s, prefix_s) = find_byte(input.as_bytes(), b'/')
+        .map(|i| (&input[..i], &input[i + 1..]))
+        .ok_or(ParseIpError::InvalidCidr)?;
     if prefix_s.contains('/') || addr_s.is_empty() || prefix_s.is_empty() {
         return Err(ParseIpError::InvalidCidr);
     }
@@ -1786,6 +1817,7 @@ mod kani_proofs {
     /// `&str`, so symbolic input is out of scope here; fuzz + unit tests
     /// cover the input space, this pins the SIIT and lenient-form verdicts).
     #[kani::proof]
+    #[kani::unwind(32)]
     fn prove_parse_and_cidr_spot_checks() {
         assert_eq!(
             parse_ip_lenient("127.1"),

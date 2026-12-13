@@ -78,16 +78,29 @@ jobs:
   kani:
     name: kani
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.100.1"
       # Pinned Kani release (F-KANI-1: no unpinned "Kani-verified" claim).
-      - run: cargo install --locked --version 0.68.0 kani-verifier
-      - run: cargo kani setup
-      - run: cargo kani -p netlatch-ip
+      - name: Cache Kani 0.68.0 toolchain and binary
+        id: kani-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install & setup Kani 0.68.0 (on cache miss)
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --version 0.68.0 kani-verifier
+          cargo kani setup
+      - name: Run Kani proofs (CaDiCaL)
+        run: cargo kani -p netlatch-ip --solver cadical
 
   miri:
     name: miri
